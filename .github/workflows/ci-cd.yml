@@ -1,0 +1,142 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  JAVA_VERSION: "21"
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Verify all modules
+        run: ./mvnw -B verify
+
+  build-push:
+    name: Build and push images
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - product-service
+          - cart-service
+          - order-service
+          - user-service
+          - payment-service
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: maven
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIP_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_EMAIL }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker for Artifact Registry
+        run: |
+          gcloud auth configure-docker "${{ vars.GCP_REGION }}-docker.pkg.dev" --quiet
+
+      - name: Build Quarkus JVM package
+        run: ./mvnw -B -pl "services/${{ matrix.service }}" -am package -DskipTests
+
+      - name: Build and push container image
+        env:
+          IMAGE_BASE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPO }}
+          SERVICE: ${{ matrix.service }}
+          SHA: ${{ github.sha }}
+        run: |
+          IMAGE="${IMAGE_BASE}/${SERVICE}"
+          docker build \
+            -f "src/main/docker/Dockerfile.jvm" \
+            -t "${IMAGE}:${SHA}" \
+            -t "${IMAGE}:latest" \
+            .
+        working-directory: services/${{ matrix.service }}
+
+      - name: Push images
+        env:
+          IMAGE_BASE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPO }}
+          SERVICE: ${{ matrix.service }}
+          SHA: ${{ github.sha }}
+        run: |
+          IMAGE="${IMAGE_BASE}/${SERVICE}"
+          docker push "${IMAGE}:${SHA}"
+          docker push "${IMAGE}:latest"
+
+  deploy:
+    name: Deploy to GKE
+    needs: build-push
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.WIP_PROVIDER }}
+          service_account: ${{ vars.GCP_SA_EMAIL }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Get GKE credentials
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ vars.GKE_CLUSTER }}
+          location: ${{ vars.GKE_LOCATION }}
+
+      - name: Deploy manifests with image digests
+        env:
+          IMAGE_BASE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.AR_REPO }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          chmod +x ./scripts/deploy.sh
+          ./scripts/deploy.sh
+
+      - name: Wait for rollouts
+        run: |
+          for svc in product-service cart-service order-service user-service payment-service; do
+            kubectl -n ecom rollout status "deployment/${svc}" --timeout=180s
+          done
+
+      - name: Show Gateway status
+        run: |
+          kubectl -n ecom get gateway,httproute,deploy,svc
+          echo "Gateway address:"
+          kubectl -n ecom get gateway ecom-gateway -o jsonpath='{.status.addresses[0].value}{"\n"}' || true

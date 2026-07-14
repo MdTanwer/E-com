@@ -1,0 +1,26 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ecom
+resources:
+  - namespace.yaml
+  - gateway/gateway.yaml
+  - gateway/httproutes/product.yaml
+  - gateway/httproutes/cart.yaml
+  - gateway/httproutes/order.yaml
+  - gateway/httproutes/user.yaml
+  - gateway/httproutes/payment.yaml
+  - apps/product/deployment.yaml
+  - apps/product/service.yaml
+  - apps/product/pdb.yaml
+  - apps/cart/deployment.yaml
+  - apps/cart/service.yaml
+  - apps/cart/pdb.yaml
+  - apps/order/deployment.yaml
+  - apps/order/service.yaml
+  - apps/order/pdb.yaml
+  - apps/user/deployment.yaml
+  - apps/user/service.yaml
+  - apps/user/pdb.yaml
+  - apps/payment/deployment.yaml
+  - apps/payment/service.yaml
+  - apps/payment/pdb.yaml
